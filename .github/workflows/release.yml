@@ -14,6 +14,8 @@ on:
       - 'patches/**'
       - 'assets/**'
       - '.github/workflows/release.yml'
+  # "Run workflow" on the Actions tab, e.g. when no runner picked a push up.
+  workflow_dispatch:
 
 permissions:
   contents: write
