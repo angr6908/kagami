@@ -18,11 +18,19 @@ use pdf::{PdfImage, is_pdf_file, scan_pdf};
 
 mod ass;
 
+mod rclone;
+use rclone::{RcloneClient, RcloneSpec};
+#[cfg(not(target_os = "macos"))]
+use rclone::{RemoteEntry, RemoteInfo};
+
 mod video;
 use video::{SUBTITLE_EXTENSIONS, VideoPlayer, is_subtitle_file, is_video_file};
 
 #[cfg(target_os = "macos")]
 mod controls;
+
+#[cfg(target_os = "macos")]
+mod cloud_browser;
 
 // The image folders live on OneDrive "Files On-Demand", so a file is usually a
 // cloud placeholder until something reads it. Reading the whole file ("the
@@ -51,9 +59,18 @@ const SCROLL_POINTS_PER_ITEM: f32 = 10.0;
 const MAX_SCROLL_STEP: isize = 20;
 const IMAGE_UPLOAD_IDLE_SECS: f64 = 0.04;
 const VIDEO_OPEN_IDLE_SECS: f64 = 0.1;
+
+/// The keys for opening something, as the empty view mentions them.
+#[cfg(target_os = "macos")]
+const OPEN_KEYS: &str = "O to browse or N to open";
+#[cfg(not(target_os = "macos"))]
+const OPEN_KEYS: &str = "N for local or O for remote";
+
 const IMAGE_EXTENSIONS: &[&str] = &["jpg", "jpeg", "png", "webp", "bmp", "gif", "tiff"];
 /// eframe Storage key for the saved playback-panel position.
 const PANEL_POS_KEY: &str = "playback_panel_pos";
+/// eframe Storage key for the last chosen rclone config file.
+const RCLONE_CONFIG_KEY: &str = "rclone_config_path";
 
 /// IINA persists the floating OSC using normalized coordinates: the horizontal
 /// centre as a fraction of the video width and the bottom edge as a fraction of
@@ -482,12 +499,18 @@ fn expand_container(p: &Path) -> Vec<Item> {
 struct ScanResult {
     root: PathBuf,
     items: Vec<Item>,
+    initial_select: Option<PathBuf>,
+    append: bool,
+    done: bool,
+    error: Option<String>,
 }
 
-/// A container expansion delivered back to the UI: the archive/PDF that was
-/// read and the entries it yielded (empty if unreadable/encrypted).
+/// A container expansion delivered back to the UI: the archive/PDF placeholder
+/// key (`path`), the local file path actually opened (`entries_disk`), and the
+/// entries it yielded (empty if unreadable/encrypted).
 struct ExpandResult {
     path: PathBuf,
+    entries_disk: PathBuf,
     entries: Vec<Item>,
 }
 
@@ -495,13 +518,23 @@ struct ExpandResult {
 /// metadata only — archives and PDFs become single [`Item::Container`]
 /// placeholders rather than being opened, so nothing downloads until the viewer
 /// browses near it. A single opened directory is its own root; otherwise titles
-/// are relative to the first path's parent.
-fn run_scan(opened: Vec<PathBuf>, tx: Sender<ScanResult>, ctx: egui::Context) {
+/// are relative to the first path's parent. The view starts at
+/// `initial_select` when it is one of the files found.
+fn run_scan(
+    opened: Vec<PathBuf>,
+    initial_select: Option<PathBuf>,
+    tx: Sender<ScanResult>,
+    ctx: egui::Context,
+) {
     let root = match opened.as_slice() {
         [] => {
             let _ = tx.send(ScanResult {
                 root: PathBuf::new(),
                 items: Vec::new(),
+                initial_select: None,
+                append: false,
+                done: true,
+                error: None,
             });
             return;
         }
@@ -527,6 +560,116 @@ fn run_scan(opened: Vec<PathBuf>, tx: Sender<ScanResult>, ctx: egui::Context) {
     let _ = tx.send(ScanResult {
         root,
         items: sort_natural(items),
+        initial_select,
+        append: false,
+        done: true,
+        error: None,
+    });
+    ctx.request_repaint();
+}
+
+/// Progressively scan an `rclone` remote tree folder-by-folder in natural
+/// order, reusing and populating the local `_meta` directory cache. Delivers
+/// the first batch of items immediately so huge OneDrive folders (100+ GB)
+/// start displaying images within seconds and never hit a recursive timeout.
+fn run_remote_scan(
+    spec: RcloneSpec,
+    target: Option<RcloneSpec>,
+    rclone: Arc<RcloneClient>,
+    cancel: Arc<AtomicBool>,
+    tx: Sender<ScanResult>,
+    ctx: egui::Context,
+) {
+    let root = spec.virtual_path();
+    let initial_select = target.map(|t| t.virtual_path());
+    let mut stack = vec![spec];
+    let mut sent_initial = false;
+    let mut first_error: Option<String> = None;
+
+    while let Some(dir) = stack.pop() {
+        if cancel.load(Ordering::Relaxed) {
+            return;
+        }
+        let entries = match rclone.list_dir_fast(&dir) {
+            Ok(e) => e,
+            Err(e) => {
+                if !sent_initial && first_error.is_none() {
+                    first_error = Some(e.to_string());
+                }
+                continue;
+            }
+        };
+
+        let mut dirs: Vec<RcloneSpec> = Vec::new();
+        let mut batch: Vec<Item> = Vec::new();
+        for entry in entries {
+            let child_spec = dir.join(&entry.name);
+            if entry.is_dir {
+                dirs.push(child_spec);
+                continue;
+            }
+            let virt = child_spec.virtual_path();
+            let size = entry.known_size();
+            if is_media_name(&virt) {
+                batch.push(Item::Remote {
+                    spec: child_spec,
+                    size,
+                    virtual_path: virt,
+                });
+            } else if is_archive_file(&virt) || is_pdf_file(&virt) {
+                batch.push(Item::RemoteContainer {
+                    spec: child_spec,
+                    size,
+                    virtual_path: virt,
+                });
+            }
+        }
+
+        // Push subdirectories in reverse natural order so DFS visits them in
+        // natural order (1, 2, ... 10) and yields media from the first folder right away.
+        dirs.sort_by(|a, b| {
+            natural_cmp(&b.path.to_ascii_lowercase(), &a.path.to_ascii_lowercase())
+        });
+        stack.extend(dirs);
+
+        if !batch.is_empty() {
+            let done = stack.is_empty();
+            let is_append = sent_initial;
+            sent_initial = true;
+            if tx
+                .send(ScanResult {
+                    root: root.clone(),
+                    items: sort_natural(batch),
+                    initial_select: if is_append {
+                        None
+                    } else {
+                        initial_select.clone()
+                    },
+                    append: is_append,
+                    done,
+                    error: None,
+                })
+                .is_err()
+            {
+                return;
+            }
+            ctx.request_repaint();
+            if done {
+                return;
+            }
+        }
+    }
+
+    if cancel.load(Ordering::Relaxed) {
+        return;
+    }
+    let _ = tx.send(ScanResult {
+        root,
+        items: Vec::new(),
+        initial_select: None,
+        append: sent_initial,
+        done: true,
+        error: if sent_initial { None } else { first_error },
     });
     ctx.request_repaint();
 }
@@ -734,14 +877,25 @@ fn decode_gif(data: &[u8], max_side: u32) -> Result<Decoded> {
 fn spawn_hydrate(
     pool: &ThreadPool,
     idx: usize,
-    path: PathBuf,
+    item: Item,
+    rclone: Arc<RcloneClient>,
     shared: Arc<SharedState>,
     done_tx: Sender<(PathBuf, bool)>,
 ) {
     let max_dist = HYDRATE_AHEAD.max(HYDRATE_BEHIND);
+    let key = item.disk_path().to_path_buf();
     pool.spawn(move || {
-        let ok = hydrate_file(&path, idx, &shared, max_dist);
-        let _ = done_tx.send((path, ok));
+        let ok = if let Some((spec, size)) = item.remote_spec() {
+            let cancelled = || {
+                shared.browsing.load(Ordering::Relaxed)
+                    || shared.cancelled.load(Ordering::Relaxed)
+                    || !still_relevant(idx, &shared, max_dist)
+            };
+            rclone.ensure_cached(spec, size, &cancelled).is_some()
+        } else {
+            hydrate_file(&key, idx, &shared, max_dist)
+        };
+        let _ = done_tx.send((key, ok));
     });
 }
 
@@ -750,6 +904,7 @@ fn spawn_decode(
     pool: &ThreadPool,
     idx: usize,
     item: Item,
+    rclone: Arc<RcloneClient>,
     max_side: u32,
     shared: Arc<SharedState>,
     max_dist: usize,
@@ -758,7 +913,8 @@ fn spawn_decode(
     ctx: egui::Context,
 ) {
     pool.spawn(move || {
-        let cancelled = || !still_relevant(idx, &shared, max_dist);
+        let cancelled =
+            || shared.cancelled.load(Ordering::Relaxed) || !still_relevant(idx, &shared, max_dist);
         // PDF pages are decoded straight from the resident document — raw images
         // arrive as ready RGBA, embedded JPEGs go through the shared decoder —
         // so they never touch the file-bytes path or its re-encode round trip.
@@ -776,7 +932,7 @@ fn spawn_decode(
                 }
             }
         } else {
-            match item.read(&cancelled) {
+            match item.read_with_rclone(&rclone, &cancelled) {
                 Some(data) => match decode_from_bytes(&data, max_side) {
                     Ok(decoded) if !cancelled() => {
                         let _ = decoded_tx.send((idx, decoded));
@@ -837,6 +993,7 @@ impl CoordState {
 
 fn run_coordinator(
     items: Arc<Vec<Item>>,
+    rclone: Arc<RcloneClient>,
     shared: Arc<SharedState>,
     decoded_tx: Sender<(usize, Decoded)>,
     repaint_ctx: egui::Context,
@@ -898,6 +1055,7 @@ fn run_coordinator(
                 &priority_pool,
                 cur,
                 items[cur].clone(),
+                rclone.clone(),
                 max_side,
                 shared.clone(),
                 dc_max,
@@ -929,6 +1087,7 @@ fn run_coordinator(
                     &decode_pool,
                     idx,
                     items[idx].clone(),
+                    rclone.clone(),
                     max_side,
                     shared.clone(),
                     dc_max,
@@ -960,7 +1119,8 @@ fn run_coordinator(
                 spawn_hydrate(
                     &hydrate_pool,
                     idx,
-                    target.to_path_buf(),
+                    items[idx].clone(),
+                    rclone.clone(),
                     shared.clone(),
                     hy_done_tx.clone(),
                 );
@@ -1156,6 +1316,149 @@ impl CachedImage {
     }
 }
 
+#[cfg(not(target_os = "macos"))]
+enum BrowserMsg {
+    Remotes(Result<Vec<RemoteInfo>, String>),
+    Dir {
+        spec: RcloneSpec,
+        /// `Ok(None)`: the cached listing on screen is still current.
+        result: Result<Option<Vec<RemoteEntry>>, String>,
+    },
+    CacheStats(rclone::CacheStats),
+}
+
+#[cfg(not(target_os = "macos"))]
+struct RemoteBrowser {
+    open: bool,
+    loading_remotes: bool,
+    loading_dir: bool,
+    remotes: Vec<RemoteInfo>,
+    current: Option<RcloneSpec>,
+    entries: Vec<RemoteEntry>,
+    error: Option<String>,
+    cache_stats: Option<rclone::CacheStats>,
+    rx: Receiver<BrowserMsg>,
+    tx: Sender<BrowserMsg>,
+}
+
+#[cfg(not(target_os = "macos"))]
+impl RemoteBrowser {
+    fn new() -> Self {
+        let (tx, rx) = crossbeam_channel::unbounded();
+        Self {
+            open: false,
+            loading_remotes: false,
+            loading_dir: false,
+            remotes: Vec::new(),
+            current: None,
+            entries: Vec::new(),
+            error: None,
+            cache_stats: None,
+            rx,
+            tx,
+        }
+    }
+
+    fn toggle(&mut self, rclone: &Arc<RcloneClient>, ctx: &egui::Context) {
+        self.open = !self.open;
+        if self.open {
+            self.refresh_remotes(rclone, ctx);
+            self.refresh_cache_stats(rclone, ctx);
+        }
+    }
+
+    fn hide(&mut self) {
+        self.open = false;
+    }
+
+    fn refresh_remotes(&mut self, rclone: &Arc<RcloneClient>, ctx: &egui::Context) {
+        self.loading_remotes = true;
+        self.error = None;
+        let rclone = Arc::clone(rclone);
+        let tx = self.tx.clone();
+        let ctx = ctx.clone();
+        thread::spawn(move || {
+            let res = rclone.list_remotes().map_err(|e| e.to_string());
+            let _ = tx.send(BrowserMsg::Remotes(res));
+            ctx.request_repaint();
+        });
+    }
+
+    fn load_dir(&mut self, spec: RcloneSpec, rclone: &Arc<RcloneClient>, ctx: &egui::Context) {
+        self.current = Some(spec.clone());
+        self.error = None;
+        let cached = rclone.cached_dir(&spec);
+        let mut need_live = true;
+        if let Some((entries, fresh)) = cached {
+            self.entries = entries;
+            self.loading_dir = false;
+            need_live = !fresh;
+        } else {
+            self.entries.clear();
+            self.loading_dir = true;
+        }
+        if !need_live {
+            return;
+        }
+        let rclone = Arc::clone(rclone);
+        let tx = self.tx.clone();
+        let ctx = ctx.clone();
+        thread::spawn(move || {
+            let res = rclone.refresh_dir(&spec, false).map_err(|e| e.to_string());
+            let _ = tx.send(BrowserMsg::Dir { spec, result: res });
+            ctx.request_repaint();
+        });
+    }
+
+    fn refresh_cache_stats(&self, rclone: &Arc<RcloneClient>, ctx: &egui::Context) {
+        let rclone = Arc::clone(rclone);
+        let tx = self.tx.clone();
+        let ctx = ctx.clone();
+        thread::spawn(move || {
+            let _ = tx.send(BrowserMsg::CacheStats(rclone.cache_stats()));
+            ctx.request_repaint();
+        });
+    }
+
+    fn poll(&mut self) {
+        while let Ok(msg) = self.rx.try_recv() {
+            match msg {
+                BrowserMsg::Remotes(res) => {
+                    self.loading_remotes = false;
+                    match res {
+                        Ok(list) => self.remotes = list,
+                        Err(e) => self.error = Some(e),
+                    }
+                }
+                BrowserMsg::Dir { spec, result } => {
+                    if self.current.as_ref() != Some(&spec) {
+                        continue;
+                    }
+                    self.loading_dir = false;
+                    match result {
+                        Ok(None) => {}
+                        Ok(Some(mut list)) => {
+                            list.sort_by(|a, b| {
+                                b.is_dir.cmp(&a.is_dir).then_with(|| {
+                                    natural_cmp(
+                                        &a.name.to_ascii_lowercase(),
+                                        &b.name.to_ascii_lowercase(),
+                                    )
+                                })
+                            });
+                            self.entries = list;
+                        }
+                        Err(e) => self.error = Some(e),
+                    }
+                }
+                BrowserMsg::CacheStats(stats) => {
+                    self.cache_stats = Some(stats);
+                }
+            }
+        }
+    }
+}
+
 struct KagamiApp {
     /// Everything being browsed: plain files and archive entries, pre-sorted.
     /// Shared (by `Arc`) with the background coordinator, so opening a folder
@@ -1168,13 +1471,24 @@ struct KagamiApp {
     cache: HashMap<usize, CachedImage>,
     pending_uploads: HashMap<usize, PendingUpload>,
     decoded_rx: Receiver<(usize, Decoded)>,
-    /// Receives the result of the current off-thread folder scan, if one is
-    /// running. Replacing it (a newer open) drops this receiver so a stale
-    /// scan's result is ignored.
+    /// Receives batches from the current off-thread folder scan, if one is
+    /// running. Replacing it (a newer open) drops this receiver and flips
+    /// `scan_cancel` so any older remote scan stops immediately.
     scan_rx: Option<Receiver<ScanResult>>,
+    scan_cancel: Arc<AtomicBool>,
     /// True while a scan is in flight and no pipeline is installed yet, so the
     /// empty view shows "Scanning…" rather than "No images found".
     scanning: bool,
+    /// Error from the most recent scan (e.g. rclone auth/network failure).
+    scan_error: Option<String>,
+    /// Shared handle to rclone operations, disk cache, and video streaming.
+    rclone: Arc<RcloneClient>,
+    /// Commands sent from the self-contained macOS native AppKit browser.
+    #[cfg(target_os = "macos")]
+    viewer_cmd_rx: Receiver<cloud_browser::ViewerCommand>,
+    /// Interactive remote folder browser modal (non-macOS fallback).
+    #[cfg(not(target_os = "macos"))]
+    remote_browser: RemoteBrowser,
     /// Archive/PDF expansions delivered from background reader threads, folded
     /// into the list in place of their placeholder as they arrive.
     expand_rx: Receiver<ExpandResult>,
@@ -1236,7 +1550,13 @@ struct KagamiApp {
 }
 
 impl KagamiApp {
-    fn new(cc: &eframe::CreationContext<'_>, initial: Vec<PathBuf>) -> Self {
+    fn new(
+        cc: &eframe::CreationContext<'_>,
+        initial_local: Vec<PathBuf>,
+        initial_remote: Option<RcloneSpec>,
+        initial_rclone_config: Option<PathBuf>,
+        open_remote_browser: bool,
+    ) -> Self {
         #[cfg(target_os = "macos")]
         open_docs::set_repaint(cc.egui_ctx.clone());
         // Cap textures only at the GPU's max 2D dimension so uploads never panic;
@@ -1248,10 +1568,30 @@ impl KagamiApp {
             .unwrap_or(8192)
             .max(1);
 
-        // A placeholder pipeline; `open_paths` installs the real one (now, if a
-        // path was passed, or after the startup picker on the first frame).
+        let saved_cfg: Option<PathBuf> = cc
+            .storage
+            .and_then(|s| eframe::get_value::<Option<String>>(s, RCLONE_CONFIG_KEY))
+            .flatten()
+            .map(PathBuf::from);
+        let rclone = Arc::new(RcloneClient::new(initial_rclone_config.or(saved_cfg)));
+
+        // A placeholder pipeline; `open_paths` / `open_remote` installs the real one.
         let (_tx, decoded_rx) = crossbeam_channel::unbounded();
         let (expand_tx, expand_rx) = crossbeam_channel::unbounded();
+        #[cfg(target_os = "macos")]
+        let (viewer_cmd_tx, viewer_cmd_rx) = crossbeam_channel::unbounded();
+        let video_host = video::VideoHost::from_window(cc);
+        #[cfg(target_os = "macos")]
+        if let Some(mtm) = objc2::MainThreadMarker::new() {
+            let viewer_window = video_host.as_ref().and_then(|h| h.view().window());
+            cloud_browser::init(
+                mtm,
+                Arc::clone(&rclone),
+                viewer_cmd_tx,
+                viewer_window,
+                cc.egui_ctx.clone(),
+            );
+        }
         let mut app = Self {
             items: Arc::new(Vec::new()),
             root: PathBuf::new(),
@@ -1260,7 +1600,14 @@ impl KagamiApp {
             pending_uploads: HashMap::new(),
             decoded_rx,
             scan_rx: None,
+            scan_cancel: Arc::new(AtomicBool::new(false)),
             scanning: false,
+            scan_error: None,
+            rclone,
+            #[cfg(target_os = "macos")]
+            viewer_cmd_rx,
+            #[cfg(not(target_os = "macos"))]
+            remote_browser: RemoteBrowser::new(),
             expand_rx,
             expand_tx,
             expanding: HashSet::new(),
@@ -1284,7 +1631,7 @@ impl KagamiApp {
             #[cfg(target_os = "macos")]
             _scroll_momentum_monitor: ScrollMomentumMonitor::install(),
             video: None,
-            video_host: video::VideoHost::from_window(cc),
+            video_host,
             subtitle_scale: video::SUBTITLE_SCALE_DEFAULT,
             video_error: None,
             video_positions: HashMap::new(),
@@ -1298,8 +1645,24 @@ impl KagamiApp {
             focus_until: None,
             first_ui_at: None,
         };
-        app.request_focus(800);
-        app.open_paths(initial);
+
+        if let Some(spec) = initial_remote {
+            app.request_focus(800);
+            app.open_remote(spec, None);
+        } else if !initial_local.is_empty() {
+            app.request_focus(800);
+            app.open_paths(initial_local);
+        } else if open_remote_browser {
+            #[cfg(target_os = "macos")]
+            {
+                cloud_browser::hold_back_viewer();
+                cloud_browser::show();
+            }
+            #[cfg(not(target_os = "macos"))]
+            app.remote_browser.toggle(&app.rclone, &cc.egui_ctx);
+        } else {
+            app.request_focus(800);
+        }
         app
     }
 
@@ -1316,19 +1679,51 @@ impl KagamiApp {
     /// pipeline is installed by `install_scanned` when the result arrives.
     /// Until then the view shows "Scanning…".
     fn open_paths(&mut self, opened: Vec<PathBuf>) {
+        self.open_paths_at(opened, None);
+    }
+
+    /// `open_paths`, starting at `target` (one of the files found) if given.
+    fn open_paths_at(&mut self, opened: Vec<PathBuf>, target: Option<PathBuf>) {
         if opened.is_empty() {
             return;
         }
+        self.scan_cancel.store(true, Ordering::Relaxed);
+        self.scan_cancel = Arc::new(AtomicBool::new(false));
+        #[cfg(target_os = "macos")]
+        cloud_browser::release_viewer();
+        self.egui_ctx
+            .send_viewport_cmd(egui::ViewportCommand::Visible(true));
         // Scan off the UI thread (the tree walk can be slow on a big OneDrive
         // tree). Replacing `scan_rx` drops any prior receiver, so a still-running
         // older scan's result is discarded.
         let (tx, rx) = crossbeam_channel::unbounded();
         let ctx = self.egui_ctx.clone();
-        thread::spawn(move || run_scan(opened, tx, ctx));
+        thread::spawn(move || run_scan(opened, target, tx, ctx));
         self.scan_rx = Some(rx);
         self.scanning = true;
+        self.scan_error = None;
         // Tear down the current pipeline so the stale folder stops showing while
         // the new scan runs.
+        self.tear_down();
+    }
+
+    /// Open an `rclone` remote path (e.g. `onedrive:Pixiv`), optionally jumping
+    /// straight to `target` once the metadata scan delivers its first batch.
+    fn open_remote(&mut self, spec: RcloneSpec, target: Option<RcloneSpec>) {
+        self.scan_cancel.store(true, Ordering::Relaxed);
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.scan_cancel = Arc::clone(&cancel);
+        #[cfg(target_os = "macos")]
+        cloud_browser::release_viewer();
+        self.egui_ctx
+            .send_viewport_cmd(egui::ViewportCommand::Visible(true));
+        let (tx, rx) = crossbeam_channel::unbounded();
+        let ctx = self.egui_ctx.clone();
+        let rclone = Arc::clone(&self.rclone);
+        thread::spawn(move || run_remote_scan(spec, target, rclone, cancel, tx, ctx));
+        self.scan_rx = Some(rx);
+        self.scanning = true;
+        self.scan_error = None;
         self.tear_down();
     }
 
@@ -1351,10 +1746,60 @@ impl KagamiApp {
         self.start_coordinator(Arc::new(Vec::new()), 0);
     }
 
-    /// Install the browsing list from a completed scan and start the background
-    /// coordinator.
+    /// Install the browsing list from a completed scan (or merge an incremental
+    /// remote batch while keeping the user's current image and cache intact).
     fn install_scanned(&mut self, result: ScanResult) {
-        let ScanResult { root, items } = result;
+        let ScanResult {
+            root,
+            items,
+            initial_select,
+            append,
+            done: _,
+            error,
+        } = result;
+
+        if append && !self.items.is_empty() {
+            if items.is_empty() {
+                return;
+            }
+            let old = self.items.clone();
+            let mut next: Vec<Item> = old.iter().cloned().collect();
+            next.extend(items);
+            let next = sort_natural(next);
+
+            let mut key_to_new: HashMap<String, usize> = HashMap::with_capacity(next.len());
+            for (i, it) in next.iter().enumerate() {
+                key_to_new.entry(it.sort_key()).or_insert(i);
+            }
+            let remap = |old_idx: usize| -> Option<usize> {
+                old.get(old_idx)
+                    .and_then(|it| key_to_new.get(&it.sort_key()).copied())
+            };
+
+            let current_index = remap(self.current_index).unwrap_or(0);
+            let mut old_cache = std::mem::take(&mut self.cache);
+            let mut new_cache = HashMap::with_capacity(old_cache.len());
+            for (old_idx, img) in old_cache.drain() {
+                if let Some(n) = remap(old_idx) {
+                    new_cache.insert(n, img);
+                }
+            }
+            self.cache = new_cache;
+            self.pending_uploads = std::mem::take(&mut self.pending_uploads)
+                .into_iter()
+                .filter_map(|(idx, upload)| remap(idx).map(|new_idx| (new_idx, upload)))
+                .collect();
+            self.deleted = self.deleted.iter().filter_map(|&i| remap(i)).collect();
+            self.video = self
+                .video
+                .take()
+                .and_then(|(idx, p)| remap(idx).map(|n| (n, p)));
+            self.last_title_index = None;
+            self.start_coordinator(Arc::new(next), current_index);
+            return;
+        }
+
+        self.scan_error = error;
         self.root = root;
         self.cache.clear();
         self.pending_uploads.clear();
@@ -1368,7 +1813,10 @@ impl KagamiApp {
         self.browse_scroll = BrowseScroll::default();
         self.last_browse_at = f64::NEG_INFINITY;
         self.reset_zoom();
-        self.start_coordinator(Arc::new(items), 0);
+        let start_idx = initial_select
+            .and_then(|t| items.iter().position(|it| it.disk_path() == t.as_path()))
+            .unwrap_or(0);
+        self.start_coordinator(Arc::new(items), start_idx);
     }
 
     /// Point the pipeline at `items` with the view on `current_index`, spawning
@@ -1388,10 +1836,13 @@ impl KagamiApp {
         });
         let (decoded_tx, decoded_rx) = crossbeam_channel::unbounded();
         let items_arc = items.clone();
+        let rclone = Arc::clone(&self.rclone);
         let shared2 = shared.clone();
         let ctx = self.egui_ctx.clone();
         let max_side = self.max_side;
-        thread::spawn(move || run_coordinator(items_arc, shared2, decoded_tx, ctx, max_side));
+        thread::spawn(move || {
+            run_coordinator(items_arc, rclone, shared2, decoded_tx, ctx, max_side)
+        });
 
         self.items = items;
         self.current_index = current_index;
@@ -1416,20 +1867,57 @@ impl KagamiApp {
         let mut idxs = window_indices(cur, count, EXPAND_AHEAD, EXPAND_BEHIND);
         idxs.push(cur);
         for i in idxs {
-            let Item::Container { path } = &self.items[i] else {
-                continue;
-            };
-            let path = path.as_ref().clone();
-            if !self.expanding.insert(path.clone()) {
-                continue; // already reading this one
+            match &self.items[i] {
+                Item::Container { path } => {
+                    let path = path.as_ref().clone();
+                    if !self.expanding.insert(path.clone()) {
+                        continue; // already reading this one
+                    }
+                    let tx = self.expand_tx.clone();
+                    let ctx = self.egui_ctx.clone();
+                    thread::spawn(move || {
+                        let entries = expand_container(&path);
+                        let _ = tx.send(ExpandResult {
+                            entries_disk: path.clone(),
+                            path,
+                            entries,
+                        });
+                        ctx.request_repaint();
+                    });
+                }
+                Item::RemoteContainer {
+                    spec,
+                    size,
+                    virtual_path,
+                } => {
+                    let key = virtual_path.clone();
+                    if !self.expanding.insert(key.clone()) {
+                        continue;
+                    }
+                    let spec = spec.clone();
+                    let size = *size;
+                    let rclone = Arc::clone(&self.rclone);
+                    let tx = self.expand_tx.clone();
+                    let ctx = self.egui_ctx.clone();
+                    thread::spawn(move || {
+                        let (entries_disk, entries) =
+                            match rclone.ensure_cached(&spec, size, &|| false) {
+                                Some(local) => {
+                                    let entries = expand_container(&local);
+                                    (local, entries)
+                                }
+                                None => (PathBuf::new(), Vec::new()),
+                            };
+                        let _ = tx.send(ExpandResult {
+                            path: key,
+                            entries_disk,
+                            entries,
+                        });
+                        ctx.request_repaint();
+                    });
+                }
+                _ => {}
             }
-            let tx = self.expand_tx.clone();
-            let ctx = self.egui_ctx.clone();
-            thread::spawn(move || {
-                let entries = expand_container(&path);
-                let _ = tx.send(ExpandResult { path, entries });
-                ctx.request_repaint();
-            });
         }
     }
 
@@ -1444,12 +1932,12 @@ impl KagamiApp {
         // of the archive/PDF just opened rather than jumping to the start.
         let on_placeholder = matches!(
             old.get(self.current_index),
-            Some(Item::Container { path }) if path.as_path() == cpath
+            Some(it) if it.is_container() && it.disk_path() == cpath
         );
 
         let mut next: Vec<Item> = old
             .iter()
-            .filter(|it| !matches!(it, Item::Container { path } if path.as_path() == cpath))
+            .filter(|it| !(it.is_container() && it.disk_path() == cpath))
             .cloned()
             .collect();
         next.extend(res.entries);
@@ -1467,7 +1955,7 @@ impl KagamiApp {
 
         let current_index = if on_placeholder {
             next.iter()
-                .position(|it| it.disk_path() == cpath)
+                .position(|it| it.disk_path() == res.entries_disk.as_path())
                 .unwrap_or(0)
         } else {
             remap(self.current_index).unwrap_or(0)
@@ -1535,6 +2023,13 @@ impl KagamiApp {
         }
         if self.items[cur].is_container() {
             // Still opening; nothing meaningful to trash yet.
+            return;
+        }
+        if self.items[cur].is_remote() {
+            eprintln!(
+                "[delete] {} is on an rclone remote; not trashing",
+                self.items[cur].display(&self.root)
+            );
             return;
         }
         let path = self.items[cur].disk_path();
@@ -1737,13 +2232,16 @@ impl KagamiApp {
             // archive file, compressed ones from a decompressed buffer.
             let opened = match &self.video_host {
                 None => Err(anyhow::anyhow!("no window to attach the video view to")),
-                Some(host) => match self.items[cur].video_source() {
+                Some(host) => match self.items[cur].video_source_with_rclone(&self.rclone) {
                     Some(VideoSource::Path(p)) => VideoPlayer::open(&p, host),
+                    Some(VideoSource::Url(url)) => VideoPlayer::open_url(&url, host),
                     Some(VideoSource::FileRange { path, start, len }) => {
                         VideoPlayer::open_range(&path, start, len, host)
                     }
                     Some(VideoSource::Bytes(data)) => VideoPlayer::open_bytes(data, host),
-                    None => Err(anyhow::anyhow!("could not read the archive entry")),
+                    None => Err(anyhow::anyhow!(
+                        "could not open video source (archive or remote unavailable)"
+                    )),
                 },
             };
             match opened {
@@ -1872,6 +2370,247 @@ impl KagamiApp {
         ctx.send_viewport_cmd(egui::ViewportCommand::Title(title));
         self.last_title_index = Some(self.current_index);
     }
+
+    #[cfg(target_os = "macos")]
+    fn poll_cloud_browser(&mut self) {
+        use cloud_browser::ViewerCommand;
+
+        while let Ok(cmd) = self.viewer_cmd_rx.try_recv() {
+            match cmd {
+                ViewerCommand::OpenLocal { paths, target } => {
+                    self.open_paths_at(paths, target);
+                    self.request_focus(400);
+                }
+                ViewerCommand::OpenRemote { folder, target } => {
+                    self.open_remote(folder, target);
+                    self.request_focus(400);
+                }
+            }
+        }
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn draw_remote_browser(&mut self, ctx: &egui::Context) {
+        self.remote_browser.poll();
+        if !self.remote_browser.open {
+            return;
+        }
+
+        // The folder to view and, for a file, where in it to start.
+        let mut open_spec: Option<(RcloneSpec, Option<RcloneSpec>)> = None;
+        let mut nav_spec: Option<RcloneSpec> = None;
+        let mut clear_cache = false;
+        let mut pick_cfg = false;
+        let mut refresh_remotes = false;
+        let mut close = false;
+
+        let mut window_open = self.remote_browser.open;
+        egui::Window::new("Remote Browser (rclone)")
+            .open(&mut window_open)
+            .collapsible(false)
+            .resizable(true)
+            .default_width(580.0)
+            .default_height(460.0)
+            .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+            .show(ctx, |ui| {
+                // Config file row
+                ui.horizontal(|ui| {
+                    ui.label("Config:");
+                    let cfg_label = self
+                        .rclone
+                        .config_path()
+                        .map(|p| p.display().to_string())
+                        .unwrap_or_else(|| "(not found)".to_string());
+                    ui.monospace(cfg_label);
+                    if ui.button("Change…").clicked() {
+                        pick_cfg = true;
+                    }
+                    if ui.button("Refresh").clicked() {
+                        refresh_remotes = true;
+                    }
+                });
+
+                ui.separator();
+
+                // Remotes bar
+                if self.remote_browser.loading_remotes {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label("Loading remotes…");
+                    });
+                } else if self.remote_browser.remotes.is_empty() {
+                    ui.label("No remotes found. Choose an rclone.conf file above.");
+                } else {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label("Remotes:");
+                        for remote in &self.remote_browser.remotes {
+                            let selected = self
+                                .remote_browser
+                                .current
+                                .as_ref()
+                                .is_some_and(|c| c.remote == remote.name);
+                            let label = format!("{} ({})", remote.name, remote.kind);
+                            if ui.selectable_label(selected, label).clicked() {
+                                nav_spec = Some(RcloneSpec::new(&remote.name, ""));
+                            }
+                        }
+                    });
+                }
+
+                if let Some(err) = &self.remote_browser.error {
+                    ui.colored_label(egui::Color32::from_rgb(255, 110, 110), err);
+                }
+
+                ui.separator();
+
+                // Navigation / action bar for the current remote directory
+                if let Some(cur) = self.remote_browser.current.clone() {
+                    ui.horizontal(|ui| {
+                        if ui
+                            .add_enabled(cur.parent().is_some(), egui::Button::new(".. Up"))
+                            .clicked()
+                            && let Some(parent) = cur.parent()
+                        {
+                            nav_spec = Some(parent);
+                        }
+                        ui.monospace(cur.to_rclone_arg());
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.button("Open Folder").clicked() {
+                                open_spec = Some((cur.clone(), None));
+                            }
+                        });
+                    });
+                    ui.separator();
+
+                    // Directory listing
+                    egui::ScrollArea::vertical()
+                        .max_height(280.0)
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            if self.remote_browser.loading_dir {
+                                ui.horizontal(|ui| {
+                                    ui.spinner();
+                                    ui.label("Listing directory…");
+                                });
+                                return;
+                            }
+                            if self.remote_browser.entries.is_empty() {
+                                ui.label("(empty folder)");
+                                return;
+                            }
+                            for entry in &self.remote_browser.entries {
+                                let child = cur.join(&entry.name);
+                                ui.horizontal(|ui| {
+                                    if entry.is_dir {
+                                        if ui
+                                            .selectable_label(
+                                                false,
+                                                format!("[dir] {}", entry.name),
+                                            )
+                                            .clicked()
+                                        {
+                                            nav_spec = Some(child.clone());
+                                        }
+                                        ui.with_layout(
+                                            egui::Layout::right_to_left(egui::Align::Center),
+                                            |ui| {
+                                                if ui.small_button("Open").clicked() {
+                                                    open_spec = Some((child, None));
+                                                }
+                                            },
+                                        );
+                                    } else {
+                                        let name_path = Path::new(&entry.name);
+                                        let viewable = is_media_name(name_path)
+                                            || is_archive_file(name_path)
+                                            || is_pdf_file(name_path);
+                                        let size_str = entry
+                                            .known_size()
+                                            .map(rclone::format_bytes)
+                                            .unwrap_or_default();
+                                        let cached = self
+                                            .rclone
+                                            .cached_file(&child, entry.known_size())
+                                            .is_some();
+                                        let prefix = if cached { "[cached] " } else { "" };
+                                        let label = format!("{prefix}{}", entry.name);
+                                        if ui
+                                            .add_enabled(
+                                                viewable,
+                                                egui::Button::new(label).frame(false),
+                                            )
+                                            .clicked()
+                                        {
+                                            open_spec = Some((cur.clone(), Some(child)));
+                                        }
+                                        ui.with_layout(
+                                            egui::Layout::right_to_left(egui::Align::Center),
+                                            |ui| {
+                                                ui.weak(size_str);
+                                            },
+                                        );
+                                    }
+                                });
+                            }
+                        });
+                } else if !self.remote_browser.remotes.is_empty() {
+                    ui.label("Select a remote above to browse folders.");
+                }
+
+                ui.separator();
+
+                // Cache footer
+                ui.horizontal(|ui| {
+                    let cache_label = match self.remote_browser.cache_stats {
+                        Some(s) => format!(
+                            "Cache: {} files ({})",
+                            s.files,
+                            rclone::format_bytes(s.bytes)
+                        ),
+                        None => "Cache: …".to_string(),
+                    };
+                    ui.label(cache_label);
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.button("Close").clicked() {
+                            close = true;
+                        }
+                        if ui.button("Clear Cache").clicked() {
+                            clear_cache = true;
+                        }
+                    });
+                });
+            });
+
+        if !window_open || close {
+            self.remote_browser.open = false;
+        }
+        if pick_cfg {
+            if let Some(cfg) = pick_rclone_config() {
+                self.rclone.set_config_path(Some(cfg));
+                self.remote_browser.current = None;
+                self.remote_browser.entries.clear();
+                self.remote_browser.refresh_remotes(&self.rclone, ctx);
+            }
+            self.request_focus(500);
+        }
+        if refresh_remotes {
+            self.remote_browser.refresh_remotes(&self.rclone, ctx);
+            self.remote_browser.refresh_cache_stats(&self.rclone, ctx);
+        }
+        if let Some(spec) = nav_spec {
+            self.remote_browser.load_dir(spec, &self.rclone, ctx);
+        }
+        if let Some((folder, target)) = open_spec {
+            self.remote_browser.open = false;
+            self.open_remote(folder, target);
+        }
+        if clear_cache {
+            if let Err(e) = self.rclone.clear_cache() {
+                self.remote_browser.error = Some(e.to_string());
+            }
+            self.remote_browser.refresh_cache_stats(&self.rclone, ctx);
+        }
+    }
 }
 
 impl eframe::App for KagamiApp {
@@ -1883,6 +2622,9 @@ impl eframe::App for KagamiApp {
         #[cfg(target_os = "macos")]
         {
             open_docs::ensure_installed();
+            if cloud_browser::settle_viewer() {
+                ctx.request_repaint();
+            }
             let launched_at = *self.first_ui_at.get_or_insert_with(std::time::Instant::now);
             if launched_at.elapsed() < Duration::from_millis(2000) {
                 ctx.request_repaint_after(Duration::from_millis(250));
@@ -1909,18 +2651,53 @@ impl eframe::App for KagamiApp {
             }
         }
 
-        // The background folder scan finished: install its browsing list.
-        if let Some(rx) = &self.scan_rx
-            && let Ok(result) = rx.try_recv()
-        {
+        // Receive incremental or final batches from the background folder scan.
+        let mut scan_batches = Vec::new();
+        let mut scan_done = false;
+        if let Some(rx) = &self.scan_rx {
+            while let Ok(result) = rx.try_recv() {
+                if result.done {
+                    scan_done = true;
+                }
+                scan_batches.push(result);
+            }
+        }
+        if scan_done {
             self.scan_rx = None;
             self.scanning = false;
-            self.install_scanned(result);
+        }
+        for batch in scan_batches {
+            if !batch.items.is_empty() || batch.done {
+                self.install_scanned(batch);
+            }
         }
 
         egui::CentralPanel::no_frame()
             .frame(egui::Frame::NONE.fill(egui::Color32::BLACK))
             .show_inside(root_ui, |ui| {
+                // O toggles the browser: on macOS the AppKit window for this
+                // Mac and the rclone remotes, elsewhere an egui window for
+                // the remotes.
+                if ui.input(|i| i.key_pressed(egui::Key::O) && !i.modifiers.command) {
+                    #[cfg(target_os = "macos")]
+                    cloud_browser::toggle();
+                    #[cfg(not(target_os = "macos"))]
+                    self.remote_browser.toggle(&self.rclone, &ctx);
+                }
+
+                #[cfg(target_os = "macos")]
+                self.poll_cloud_browser();
+
+                // On non-macOS, keep the egui modal in front and pause media keys.
+                #[cfg(not(target_os = "macos"))]
+                if self.remote_browser.open {
+                    if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                        self.remote_browser.hide();
+                    }
+                    self.draw_remote_browser(&ctx);
+                    return;
+                }
+
                 // N reopens the file/folder picker to browse a new selection;
                 // cancelling keeps the current one. Handled before the
                 // empty-list return so it also works from "No images found".
@@ -1936,9 +2713,11 @@ impl eframe::App for KagamiApp {
 
                 if self.items.is_empty() || self.deleted.len() == self.items.len() {
                     let message = if self.scanning {
-                        "Scanning…"
+                        "Scanning…".to_string()
+                    } else if let Some(err) = &self.scan_error {
+                        format!("Scan failed: {err}\nPress {OPEN_KEYS}")
                     } else {
-                        "No images found — press N to open"
+                        format!("No images found — press {OPEN_KEYS}")
                     };
                     ui.centered_and_justified(|ui| {
                         ui.label(
@@ -2335,6 +3114,11 @@ impl eframe::App for KagamiApp {
 
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
         eframe::set_value(storage, PANEL_POS_KEY, &self.playback_panel_pos);
+        let cfg = self
+            .rclone
+            .config_path()
+            .map(|p| p.to_string_lossy().into_owned());
+        eframe::set_value(storage, RCLONE_CONFIG_KEY, &cfg);
     }
 }
 
@@ -2650,6 +3434,14 @@ fn pick_subtitle() -> Option<PathBuf> {
         .pick_file()
 }
 
+#[cfg(not(target_os = "macos"))]
+fn pick_rclone_config() -> Option<PathBuf> {
+    rfd::FileDialog::new()
+        .set_title("Select rclone.conf")
+        .add_filter("rclone config", &["conf"])
+        .pick_file()
+}
+
 /// Folder picker fallback for non-macOS platforms (rfd can't offer a combined
 /// file-or-folder dialog).
 #[cfg(not(target_os = "macos"))]
@@ -2835,29 +3627,74 @@ mod open_docs {
     }
 }
 
+struct CliArgs {
+    local: Vec<PathBuf>,
+    remote: Option<RcloneSpec>,
+    rclone_config: Option<PathBuf>,
+}
+
+fn parse_cli_args() -> CliArgs {
+    let mut local = Vec::new();
+    let mut remote = None;
+    let mut rclone_config = None;
+    let mut args = std::env::args_os().skip(1);
+    while let Some(arg) = args.next() {
+        if arg == "--rclone-config" {
+            if let Some(p) = args.next() {
+                rclone_config = Some(PathBuf::from(p));
+            }
+            continue;
+        }
+        if let Some(s) = arg.to_str() {
+            if let Some(p) = s.strip_prefix("--rclone-config=") {
+                rclone_config = Some(PathBuf::from(p));
+                continue;
+            }
+            if let Some(spec) = RcloneSpec::parse(s) {
+                remote = Some(spec);
+                continue;
+            }
+        }
+        local.push(PathBuf::from(arg));
+    }
+    CliArgs {
+        local,
+        remote,
+        rclone_config,
+    }
+}
+
 fn main() -> Result<()> {
     video::preload();
     #[cfg(target_os = "macos")]
     open_docs::install_at_launch();
 
-    let initial: Vec<PathBuf> = std::env::args_os().skip(1).map(PathBuf::from).collect();
+    let cli = parse_cli_args();
     #[cfg(not(target_os = "macos"))]
-    let initial = if initial.is_empty() {
+    let initial_local = if cli.local.is_empty() && cli.remote.is_none() {
         let picked = pick_paths();
         if picked.is_empty() {
             return Ok(());
         }
         picked
     } else {
-        initial
+        cli.local
     };
+    #[cfg(target_os = "macos")]
+    let initial_local = cli.local;
+    let initial_remote = cli.remote;
+    let initial_rclone_config = cli.rclone_config;
+    let open_remote_browser = initial_local.is_empty()
+        && initial_remote.is_none()
+        && rclone::has_configured_rclone(initial_rclone_config.as_deref());
 
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("Kagami")
             .with_icon(load_icon())
-            .with_maximized(true)
-            .with_active(true),
+            .with_maximized(!open_remote_browser)
+            .with_visible(!open_remote_browser)
+            .with_active(!open_remote_browser),
         ..Default::default()
     };
 
@@ -2866,12 +3703,19 @@ fn main() -> Result<()> {
         options,
         Box::new(move |cc| {
             #[cfg(target_os = "macos")]
-            let initial = if initial.is_empty() {
-                launch_selection()
-            } else {
-                initial
-            };
-            Ok(Box::new(KagamiApp::new(cc, initial)))
+            let initial_local =
+                if initial_local.is_empty() && initial_remote.is_none() && !open_remote_browser {
+                    launch_selection()
+                } else {
+                    initial_local
+                };
+            Ok(Box::new(KagamiApp::new(
+                cc,
+                initial_local,
+                initial_remote,
+                initial_rclone_config,
+                open_remote_browser,
+            )))
         }),
     )
     .map_err(|e| anyhow::anyhow!("eframe error: {}", e))?;

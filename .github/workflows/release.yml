@@ -6,10 +6,12 @@ on:
     paths:
       - 'src/**'
       - 'build.rs'
+      - 'macos/**'
       - 'Cargo.toml'
       - 'Cargo.lock'
       - '.cargo/**'
       - 'scripts/**'
+      - 'patches/**'
       - 'assets/**'
       - '.github/workflows/release.yml'
 
@@ -46,6 +48,15 @@ jobs:
           hdiutil detach /Volumes/VLC
           bash scripts/vlc-cache-gen.sh vendor/vlc
       - run: cargo build --release
+      # Kagami ships its own rclone: upstream at a pinned release plus
+      # patches/rclone (OneDrive listings that ask only for the fields Kagami
+      # needs, ~4x faster, and a `changes` command that brings a cached folder
+      # up to date in one request). The app falls back to a system rclone.
+      - uses: actions/setup-go@v7
+        with:
+          go-version: '1.27'
+          cache: false
+      - run: bash scripts/build-rclone.sh
 
       - name: Package Kagami.app  # .app bundle launches without a terminal
         run: |
@@ -53,6 +64,8 @@ jobs:
           app="Kagami.app"
           mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
           cp target/release/Kagami "$app/Contents/MacOS/"
+          cp target/rclone/rclone "$app/Contents/MacOS/"
+          codesign --force --sign - "$app/Contents/MacOS/rclone"
 
           # Vendor libvlc + its plugins into the bundle so the .app is
           # self-contained and needs nothing installed. Built-ins only.

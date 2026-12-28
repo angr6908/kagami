@@ -1,0 +1,249 @@
+onedrive: add a "changes" backend command that reads a folder's delta feed
+
+A caller that keeps its own copy of a directory listing can bring it up to
+date for the cost of the changes, instead of listing the directory again:
+one request (~0.5s) when nothing changed, against 35s to list a 14,343-file
+folder even with list_minimal_fields. It also sees renames and same-size
+rewrites, which a folder's size in its parent's listing does not show.
+
+    rclone backend changes onedrive: path/to/dir              -> {"token": ...}
+    rclone backend changes onedrive: path/to/dir -o token=T   -> {"token", "items", "removed"}
+
+Kagami calls it through rcd's backend/command. Stock rclone answers
+"command not found", and Kagami then falls back to re-listing.
+Applies to rclone v1.76.1 on top of 0001 (see scripts/build-rclone.sh).
+
+diff --git a/backend/onedrive/changes.go b/backend/onedrive/changes.go
+new file mode 100644
+index 0000000..a05d824
+--- /dev/null
++++ b/backend/onedrive/changes.go
+@@ -0,0 +1,216 @@
++package onedrive
++
++import (
++	"context"
++	"errors"
++	"fmt"
++	"net/http"
++	"net/url"
++	"path"
++	"strings"
++	"time"
++
++	"github.com/rclone/rclone/backend/onedrive/api"
++	"github.com/rclone/rclone/fs"
++	"github.com/rclone/rclone/lib/rest"
++)
++
++var commandHelp = []fs.CommandHelp{{
++	Name:  "changes",
++	Short: "Show what changed in a directory since a previous call.",
++	Long: `This reads the OneDrive delta feed of one directory, so a caller
++that keeps its own copy of a listing can bring it up to date for the
++cost of the changes instead of listing the directory again.
++
++Call it once without a token to get one, then list the directory:
++
++    rclone backend changes onedrive: path/to/dir
++
++Later, pass the token back to get the direct children of the directory
++that were added or changed since, and a new token for next time:
++
++    rclone backend changes onedrive: path/to/dir -o token=TOKEN
++
++The result is JSON:
++
++    {
++      "token": "next token",
++      "items": [ lsjson-style items (Path, Name, Size, ModTime, IsDir, ID) ],
++      "removed": [ "ID", ... ]
++    }
++
++"removed" holds the item IDs (the part of an ID after any "#") of
++items that are no longer direct children: deleted, moved out, or
++changed further down the tree. Drop any listed entry with one of these
++IDs, then add or replace (by ID) every entry in "items". If the token has expired the result is {"reset": true}: list
++the directory again and start over with a new token.`,
++	Opts: map[string]string{
++		"token": "Token returned by a previous call.",
++	},
++}}
++
++// Command the backend to run a named command
++//
++// The command run is name
++// args may be used to read arguments from
++// opts may be used to read optional arguments from
++//
++// The result should be capable of being JSON encoded
++// If it is a string or a []string it will be shown to the user
++// otherwise it will be JSON encoded and shown to the user like that
++func (f *Fs) Command(ctx context.Context, name string, arg []string, opt map[string]string) (out any, err error) {
++	switch name {
++	case "changes":
++		dir := ""
++		if len(arg) > 0 {
++			dir = strings.Trim(arg[0], "/")
++		}
++		return f.changes(ctx, dir, opt["token"])
++	default:
++		return nil, fs.ErrorCommandNotFound
++	}
++}
++
++// changesResult is the result of the "changes" command
++type changesResult struct {
++	Token   string        `json:"token,omitempty"`
++	Reset   bool          `json:"reset,omitempty"`
++	Items   []changesItem `json:"items"`
++	Removed []string      `json:"removed"`
++}
++
++// changesItem has the lsjson fields of a changed direct child
++type changesItem struct {
++	Path    string
++	Name    string
++	Size    int64
++	ModTime string
++	IsDir   bool
++	ID      string
++}
++
++// changes reads the delta feed of dir since token, or returns a token for
++// "now" when token is empty.
++func (f *Fs) changes(ctx context.Context, dir, token string) (*changesResult, error) {
++	directoryID, err := f.dirCache.FindDir(ctx, dir, false)
++	if err != nil {
++		return nil, err
++	}
++	dirItemID, _, _ := f.parseNormalizedID(directoryID)
++	starting := token == ""
++	if starting {
++		token = "latest"
++	}
++
++	opts := f.newOptsCall(directoryID, "GET", "/delta")
++	opts.Parameters = url.Values{
++		"token": {token},
++		"$top":  {fmt.Sprintf("%d", f.opt.ListChunk)},
++	}
++	if f.opt.ListMinimalFields {
++		opts.Parameters.Set("$select", listMinimalFields)
++	}
++
++	// The feed can mention an item more than once: the last mention wins.
++	type change struct {
++		item    *changesItem // nil when removed
++		removed bool
++	}
++	changed := map[string]change{}
++	var order []string
++	note := func(id string, c change) {
++		if _, ok := changed[id]; !ok {
++			order = append(order, id)
++		}
++		changed[id] = c
++	}
++
++	for {
++		var delta api.DeltaResponse
++		var resp *http.Response
++		err = f.pacer.Call(func() (bool, error) {
++			resp, err = f.srv.CallJSON(ctx, &opts, nil, &delta)
++			return shouldRetry(ctx, resp, err)
++		})
++		if err != nil {
++			if resp != nil && resp.StatusCode == http.StatusGone {
++				// The token expired (resyncRequired): start again.
++				return &changesResult{Reset: true, Items: []changesItem{}, Removed: []string{}}, nil
++			}
++			return nil, fmt.Errorf("couldn't read changes: %w", err)
++		}
++		if !starting {
++			for i := range delta.Value {
++				item := &delta.Value[i]
++				id := strings.ToLower(itemID(item.ID))
++				if id == "" || strings.EqualFold(id, itemID(dirItemID)) {
++					continue // the directory itself
++				}
++				parent := item.ParentReference
++				if item.Deleted != nil || parent == nil || !strings.EqualFold(parent.ID, itemID(dirItemID)) {
++					note(id, change{removed: true})
++					continue
++				}
++				item.Name = f.opt.Enc.ToStandardName(item.GetName())
++				entry, err := f.itemToDirEntry(ctx, dir, item)
++				if err != nil {
++					return nil, err
++				}
++				if entry == nil {
++					note(id, change{removed: true}) // hidden, e.g. a OneNote file
++					continue
++				}
++				note(id, change{item: newChangesItem(ctx, entry)})
++			}
++		}
++		if delta.NextLink != "" {
++			opts = rest.Opts{Method: "GET", RootURL: delta.NextLink}
++			continue
++		}
++		u, err := url.Parse(delta.DeltaLink)
++		if err != nil {
++			return nil, fmt.Errorf("bad delta link: %w", err)
++		}
++		result := &changesResult{
++			Token:   u.Query().Get("token"),
++			Items:   []changesItem{},
++			Removed: []string{},
++		}
++		if result.Token == "" {
++			return nil, errors.New("no token in the delta link")
++		}
++		for _, id := range order {
++			if c := changed[id]; c.removed {
++				result.Removed = append(result.Removed, id)
++			} else {
++				result.Items = append(result.Items, *c.item)
++			}
++		}
++		return result, nil
++	}
++}
++
++// itemID returns the item part of a normalized "driveID#itemID" ID
++func itemID(id string) string {
++	if i := strings.LastIndexByte(id, '#'); i >= 0 {
++		return id[i+1:]
++	}
++	return id
++}
++
++func newChangesItem(ctx context.Context, entry fs.DirEntry) *changesItem {
++	item := &changesItem{
++		Path:    entry.Remote(),
++		Name:    path.Base(entry.Remote()),
++		Size:    entry.Size(),
++		ModTime: entry.ModTime(ctx).Format(time.RFC3339Nano),
++	}
++	_, item.IsDir = entry.(fs.Directory)
++	if ider, ok := entry.(fs.IDer); ok {
++		item.ID = ider.ID()
++	}
++	return item
++}
++
++// Check the interfaces are satisfied
++var _ fs.Commander = (*Fs)(nil)
+diff --git a/backend/onedrive/onedrive.go b/backend/onedrive/onedrive.go
+index bec0090..36b541c 100644
+--- a/backend/onedrive/onedrive.go
++++ b/backend/onedrive/onedrive.go
+@@ -132,6 +132,7 @@ func init() {
+ 		Description: "Microsoft OneDrive",
+ 		NewFs:       NewFs,
+ 		Config:      Config,
++		CommandHelp: commandHelp,
+ 		MetadataInfo: &fs.MetadataInfo{
+ 			System: systemMetadataInfo,
+ 			Help:   metadataHelp,

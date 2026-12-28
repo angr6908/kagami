@@ -1,0 +1,4 @@
+module KagamiHost {
+    header "kagami_host.h"
+    export *
+}

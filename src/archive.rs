@@ -51,6 +51,21 @@ pub enum Item {
     Container {
         path: Arc<PathBuf>,
     },
+    /// A media file hosted on an `rclone` remote (e.g. OneDrive). `virtual_path`
+    /// is the synthetic `rclone://<remote>/<path>` key used by `disk_path()`.
+    Remote {
+        spec: crate::rclone::RcloneSpec,
+        size: Option<u64>,
+        virtual_path: PathBuf,
+    },
+    /// An un-expanded archive or PDF on an `rclone` remote. Downloaded to the
+    /// local disk cache only when the viewer navigates near it, then expanded
+    /// from the cached file in place.
+    RemoteContainer {
+        spec: crate::rclone::RcloneSpec,
+        size: Option<u64>,
+        virtual_path: PathBuf,
+    },
 }
 
 impl Item {
@@ -61,17 +76,24 @@ impl Item {
             Item::Archived { entry, .. } => Path::new(entry),
             Item::Pdf { name, .. } => Path::new(name),
             Item::Container { path } => path,
+            Item::Remote { virtual_path, .. } | Item::RemoteContainer { virtual_path, .. } => {
+                virtual_path
+            }
         }
     }
 
     /// The file on disk backing this item — the archive itself for archived
     /// entries. This is what hydration touches and what the Trash would take.
+    /// For remote items, this is the synthetic `rclone://...` identity path.
     pub fn disk_path(&self) -> &Path {
         match self {
             Item::File(p) => p,
             Item::Archived { archive, .. } => archive,
             Item::Pdf { doc, .. } => doc.disk(),
             Item::Container { path } => path,
+            Item::Remote { virtual_path, .. } | Item::RemoteContainer { virtual_path, .. } => {
+                virtual_path
+            }
         }
     }
 
@@ -83,9 +105,22 @@ impl Item {
         matches!(self, Item::Pdf { .. })
     }
 
+    pub fn is_remote(&self) -> bool {
+        matches!(self, Item::Remote { .. } | Item::RemoteContainer { .. })
+    }
+
+    pub fn remote_spec(&self) -> Option<(&crate::rclone::RcloneSpec, Option<u64>)> {
+        match self {
+            Item::Remote { spec, size, .. } | Item::RemoteContainer { spec, size, .. } => {
+                Some((spec, *size))
+            }
+            _ => None,
+        }
+    }
+
     /// An un-expanded archive/PDF placeholder (see [`Item::Container`]).
     pub fn is_container(&self) -> bool {
-        matches!(self, Item::Container { .. })
+        matches!(self, Item::Container { .. } | Item::RemoteContainer { .. })
     }
 
     /// Title string relative to the opened root: `sub/img.jpg`, or
@@ -104,6 +139,9 @@ impl Item {
             },
             // The archive/PDF file itself while it is still being opened.
             Item::Container { .. } => disk.into_owned(),
+            Item::Remote { spec, .. } | Item::RemoteContainer { spec, .. } => {
+                spec.display_relative(root)
+            }
         }
     }
 
@@ -128,6 +166,9 @@ impl Item {
             // Sort the placeholder where the archive/PDF file lives, so its
             // entries (keyed `path/entry`) slot in right after it once expanded.
             Item::Container { path } => path.to_string_lossy().to_ascii_lowercase(),
+            Item::Remote { virtual_path, .. } | Item::RemoteContainer { virtual_path, .. } => {
+                virtual_path.to_string_lossy().to_ascii_lowercase()
+            }
         }
     }
 
@@ -159,7 +200,27 @@ impl Item {
             // PDF entries are always images, never video.
             Item::Pdf { .. } => None,
             // Not playable until expanded into its entries.
-            Item::Container { .. } => None,
+            Item::Container { .. } | Item::RemoteContainer { .. } => None,
+            // Remote videos need an RcloneClient (see `video_source_with_rclone`).
+            Item::Remote { .. } => None,
+        }
+    }
+
+    /// Like [`Item::video_source`], but also resolves `rclone` remote videos
+    /// (playing from local cache if present, otherwise streaming via
+    /// `rclone serve http`).
+    pub fn video_source_with_rclone(
+        &self,
+        rclone: &crate::rclone::RcloneClient,
+    ) -> Option<VideoSource> {
+        match self {
+            Item::Remote { spec, size, .. } => {
+                if let Some(cached) = rclone.cached_file(spec, *size) {
+                    return Some(VideoSource::Path(cached));
+                }
+                rclone.video_url(spec).ok().map(VideoSource::Url)
+            }
+            _ => self.video_source(),
         }
     }
 
@@ -180,7 +241,22 @@ impl Item {
             // the resident document via `pdf_image` in the decode worker.
             Item::Pdf { .. } => None,
             // A placeholder has no displayable bytes; it is expanded, not read.
-            Item::Container { .. } => None,
+            Item::Container { .. } | Item::RemoteContainer { .. } => None,
+            // Remote reads need an RcloneClient (see `read_with_rclone`).
+            Item::Remote { .. } => None,
+        }
+    }
+
+    /// Like [`Item::read`], but also reads `rclone` remote items through the
+    /// persistent local disk cache.
+    pub fn read_with_rclone(
+        &self,
+        rclone: &crate::rclone::RcloneClient,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Option<Vec<u8>> {
+        match self {
+            Item::Remote { spec, size, .. } => rclone.read_bytes(spec, *size, cancelled),
+            _ => self.read(cancelled),
         }
     }
 
@@ -197,6 +273,7 @@ impl Item {
 /// See [`Item::video_source`].
 pub enum VideoSource {
     Path(PathBuf),
+    Url(String),
     FileRange { path: PathBuf, start: u64, len: u64 },
     Bytes(Vec<u8>),
 }

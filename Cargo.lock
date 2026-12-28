@@ -20,6 +20,7 @@ dependencies = [
  "raw-window-handle",
  "rfd",
  "serde",
+ "serde_json",
  "trash",
  "zip",
 ]

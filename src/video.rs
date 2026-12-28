@@ -307,6 +307,20 @@ impl VideoPlayer {
         Self::start(mtm, media, std::ptr::null_mut(), host)
     }
 
+    /// Stream a video from an HTTP/remote URL (used for `rclone serve http`
+    /// playback of OneDrive videos without downloading the entire file first).
+    pub fn open_url(url: &str, host: &VideoHost) -> Result<Self> {
+        let mtm =
+            MainThreadMarker::new().ok_or_else(|| anyhow!("video must open on main thread"))?;
+        let curl = CString::new(url).map_err(|_| anyhow!("url contains a NUL byte"))?;
+        let instance = Self::shared_instance()?;
+        let media = unsafe { libvlc_media_new_location(instance, curl.as_ptr()) };
+        if media.is_null() {
+            return Err(anyhow!("libvlc_media_new_location failed"));
+        }
+        Self::start(mtm, media, std::ptr::null_mut(), host)
+    }
+
     /// Play a video held entirely in memory (a decompressed archive entry).
     /// The buffer is served to libvlc through the `src_*` read/seek callbacks,
     /// so nothing is extracted to disk.
@@ -1182,6 +1196,10 @@ unsafe extern "C" {
     fn libvlc_media_new_path(
         inst: *mut libvlc_instance_t,
         path: *const c_char,
+    ) -> *mut libvlc_media_t;
+    fn libvlc_media_new_location(
+        inst: *mut libvlc_instance_t,
+        mrl: *const c_char,
     ) -> *mut libvlc_media_t;
     fn libvlc_media_new_callbacks(
         inst: *mut libvlc_instance_t,

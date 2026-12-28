@@ -1,0 +1,74 @@
+onedrive: add list_minimal_fields to $select only the fields listings need
+
+OneDrive returns every property of every item in a directory listing,
+including a pre-authenticated download URL per file, which costs ~10ms per
+item on OneDrive Personal. Asking for just the fields rclone reads makes a
+1,363-file listing take 3.3s instead of 14-15s, with ~5x less data.
+
+Kagami enables it with RCLONE_ONEDRIVE_LIST_MINIMAL_FIELDS=true on its rcd.
+Applies to rclone v1.76.1 (see scripts/build-rclone.sh).
+
+diff --git a/backend/onedrive/onedrive.go b/backend/onedrive/onedrive.go
+index 8f86650..bec0090 100644
+--- a/backend/onedrive/onedrive.go
++++ b/backend/onedrive/onedrive.go
+@@ -68,6 +68,12 @@ const (
+ 	// exactly 250Mi sends everything the server would refuse to multipart.
+ 	maxSinglePartSize = 250 * fs.Mebi
+ 
++	// listMinimalFields is what list_minimal_fields asks for: every field
++	// that listAll, itemToDirEntry and setMetaData read, apart from the file
++	// facet (hashes, MIME type) and the descriptive metadata. parentReference
++	// stays because GetID needs its driveId.
++	listMinimalFields = "id,name,size,lastModifiedDateTime,createdDateTime,fileSystemInfo,folder,package,remoteItem,parentReference,deleted"
++
+ 	regionGlobal = "global"
+ 	regionUS     = "us"
+ 	regionDE     = "de"
+@@ -290,6 +296,25 @@ cases, rclone will fall back to normal copy (which will be slightly slower).`,
+ 			Help:     "Size of listing chunk.",
+ 			Default:  1000,
+ 			Advanced: true,
++		}, {
++			Name:    "list_minimal_fields",
++			Default: false,
++			Help: `Ask only for the fields rclone needs when listing directories.
++
++By default OneDrive returns every property of every item in a
++directory listing, including a pre-authenticated download URL for
++each file. Building those makes listings slow, around 10ms per item
++on OneDrive Personal. With this set rclone asks for just the
++properties it uses (with $select), which makes listing a large
++directory about 4 times faster and the response about 5 times
++smaller.
++
++Objects that come from a listing then have no hash or MIME type, and
++no created-by, last-modified-by, description, shared or
++malware-detected metadata. Leave this off if you rely on those, for
++example with rclone check or lsjson --metadata. Objects looked up by
++path still read everything.`,
++			Advanced: true,
+ 		}, {
+ 			Name:    "no_versions",
+ 			Default: false,
+@@ -831,6 +856,7 @@ type Options struct {
+ 	ExposeOneNoteFiles      bool                 `config:"expose_onenote_files"`
+ 	ServerSideAcrossConfigs bool                 `config:"server_side_across_configs"`
+ 	ListChunk               int64                `config:"list_chunk"`
++	ListMinimalFields       bool                 `config:"list_minimal_fields"`
+ 	NoVersions              bool                 `config:"no_versions"`
+ 	HardDelete              bool                 `config:"hard_delete"`
+ 	LinkScope               string               `config:"link_scope"`
+@@ -1559,7 +1585,11 @@ func (f *Fs) _listAll(ctx context.Context, dirID string, directoriesOnly bool, f
+ func (f *Fs) listAll(ctx context.Context, dirID string, directoriesOnly bool, filesOnly bool, fn listAllFn) (err error) {
+ 	// Top parameter asks for bigger pages of data
+ 	// https://dev.onedrive.com/odata/optional-query-parameters.htm
+-	opts := f.newOptsCall(dirID, "GET", fmt.Sprintf("/children?$top=%d", f.opt.ListChunk))
++	route := fmt.Sprintf("/children?$top=%d", f.opt.ListChunk)
++	if f.opt.ListMinimalFields {
++		route += "&$select=" + listMinimalFields
++	}
++	opts := f.newOptsCall(dirID, "GET", route)
+ 	var result api.ListChildrenResponse
+ 	return f._listAll(ctx, dirID, directoriesOnly, filesOnly, fn, &opts, &result, &result.Value, &result.NextLink)
+ }
